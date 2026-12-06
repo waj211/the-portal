@@ -1,4 +1,4 @@
-import { users, npcPersonas, onboardingSteps, type User, type InsertUser, type NpcPersona, type InsertNpcPersona, type OnboardingStep, type InsertOnboardingStep } from "@shared/schema";
+import { users, npcPersonas, onboardingSteps, contactMessages, type User, type InsertUser, type NpcPersona, type InsertNpcPersona, type OnboardingStep, type InsertOnboardingStep, type InsertContactMessage, type ContactMessage } from "@shared/schema";
 import { db } from "./db";
 import { eq } from "drizzle-orm";
 import { hashPasswordIfNeeded } from "./passwords";
@@ -8,8 +8,10 @@ export interface IStorage {
   getUser(id: number): Promise<User | undefined>;
   getUserByUsername(username: string): Promise<User | undefined>;
   getUserByEmail(email: string): Promise<User | undefined>;
+  getUserByWalletAddress(walletAddress: string): Promise<User | undefined>;
   createUser(user: InsertUser): Promise<User>;
   updateUser(id: number, data: Partial<InsertUser>): Promise<User | undefined>;
+  createContactMessage(message: InsertContactMessage): Promise<ContactMessage>;
   
   // NPC Persona operations
   getAllNpcPersonas(): Promise<NpcPersona[]>;
@@ -31,7 +33,7 @@ export class DatabaseStorage implements IStorage {
       {
         name: "Nova, the Curator",
         icon: "fas fa-user-astronaut",
-        message: "Welcome to The Portal! Would you like to learn about our privacy principles or explore the creator tools preview?",
+        message: "I’m Nova, The Portal’s guided tour. Choose a topic below for prewritten information about the prototype.",
         active: true
       },
       {
@@ -76,6 +78,11 @@ export class DatabaseStorage implements IStorage {
     return user || undefined;
   }
 
+  async getUserByWalletAddress(walletAddress: string): Promise<User | undefined> {
+    const [user] = await db.select().from(users).where(eq(users.walletAddress, walletAddress));
+    return user || undefined;
+  }
+
   async createUser(insertUser: InsertUser): Promise<User> {
     const password = await hashPasswordIfNeeded(insertUser.password);
     return db.transaction(async (transaction) => {
@@ -106,6 +113,11 @@ export class DatabaseStorage implements IStorage {
       .where(eq(users.id, id))
       .returning();
     return user || undefined;
+  }
+
+  async createContactMessage(message: InsertContactMessage): Promise<ContactMessage> {
+    const [created] = await db.insert(contactMessages).values(message).returning();
+    return created;
   }
 
   async getAllNpcPersonas(): Promise<NpcPersona[]> {

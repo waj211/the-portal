@@ -20,7 +20,7 @@ export default function ItemDetails() {
               <i aria-hidden="true" className="fas fa-box-open text-4xl text-purple-400" />
               <h1 className="font-orbitron text-2xl text-white">Listing unavailable</h1>
               <p className="max-w-xl text-gray-300">
-                No verified listing details are available. Sample owners, prices, traits, and transaction histories have been removed.
+                No verified listing details are available. Sample owners, prices, traits, and transaction histories are not shown.
               </p>
               <Button
                 variant="outline"

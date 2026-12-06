@@ -8,17 +8,17 @@ import NpcConcierge from "@/components/npc-concierge";
 import OnboardingWizard from "@/components/onboarding-wizard";
 import Footer from "@/components/footer";
 import LoginModal from "@/components/modals/login-modal";
-import WalletConnectModal from "@/components/modals/wallet-connect-modal";
 import SignupModal from "@/components/modals/signup-modal";
+import { useWalletConnectModal } from "@/components/wallet-connect-modal-provider";
 
 export default function Home() {
-  const [isWalletModalOpen, setIsWalletModalOpen] = useState(false);
   const [isSignupModalOpen, setIsSignupModalOpen] = useState(false);
   const [isLoginModalOpen, setIsLoginModalOpen] = useState(false);
   const [, setLocation] = useLocation();
+  const openWalletModal = useWalletConnectModal();
 
   const handleEnterWithWallet = () => {
-    setIsWalletModalOpen(true);
+    openWalletModal();
   };
 
   const handleJoinNow = () => {
@@ -54,11 +54,6 @@ export default function Home() {
       <NpcConcierge />
       <OnboardingWizard />
       <Footer />
-      
-      <WalletConnectModal 
-        isOpen={isWalletModalOpen} 
-        onClose={() => setIsWalletModalOpen(false)} 
-      />
       
       <SignupModal 
         isOpen={isSignupModalOpen} 

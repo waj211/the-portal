@@ -9,13 +9,18 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import portalLogoPath from "@assets/image_1750081367374.png";
+import { useAccount, useDisconnect } from "wagmi";
+import { useWalletConnectModal } from "@/components/wallet-connect-modal-provider";
 
 export default function Header() {
-  const [isWalletConnecting, setIsWalletConnecting] = useState(false);
   const [currentLanguage, setCurrentLanguage] = useState('EN');
   const [searchQuery, setSearchQuery] = useState('');
   const [isSearchFocused, setIsSearchFocused] = useState(false);
   const searchRef = useRef<HTMLDivElement>(null);
+  const openWalletModal = useWalletConnectModal();
+  const { address, chain, isConnected } = useAccount();
+  const { disconnect } = useDisconnect();
+  const shortAddress = address ? `${address.slice(0, 6)}…${address.slice(-4)}` : "";
 
   const handleSearch = (query: string) => {
     setSearchQuery(query);
@@ -101,164 +106,13 @@ export default function Header() {
   
   const handleLanguageChange = (languageCode: string) => {
     setCurrentLanguage(languageCode);
-    // In a real app, this would trigger translation system
-    console.log('Language changed to:', languageCode);
-    
-    // Show language change notification
     const notification = document.createElement('div');
     notification.className = 'fixed top-20 right-4 bg-cyan-400/20 backdrop-blur-md border border-cyan-400/30 text-cyan-400 px-4 py-2 rounded-lg z-50';
-    notification.textContent = `Language changed to ${languages.find(l => l.code === languageCode)?.name}`;
+    notification.textContent = 'Language selection preview — translation is not available yet.';
     document.body.appendChild(notification);
     
     setTimeout(() => {
       notification.remove();
-    }, 3000);
-  };
-
-  const handleConnectWallet = async () => {
-    setIsWalletConnecting(true);
-    
-    // Simulate wallet connection process
-    const walletWindow = window.open('', '_blank', 'width=500,height=600,scrollbars=yes,resizable=yes');
-    if (walletWindow) {
-      walletWindow.document.write(`
-        <!DOCTYPE html>
-        <html lang="en">
-        <head>
-          <meta charset="UTF-8">
-          <meta name="viewport" content="width=device-width, initial-scale=1.0">
-          <title>Connect Wallet - The Portal</title>
-          <style>
-            * { margin: 0; padding: 0; box-sizing: border-box; }
-            body { 
-              font-family: 'Inter', sans-serif; 
-              background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%);
-              color: white;
-              height: 100vh;
-              display: flex;
-              align-items: center;
-              justify-content: center;
-              padding: 2rem;
-            }
-            .wallet-container {
-              background: rgba(15, 23, 42, 0.9);
-              backdrop-filter: blur(15px);
-              padding: 3rem;
-              border-radius: 1rem;
-              border: 1px solid rgba(6, 182, 212, 0.3);
-              max-width: 400px;
-              width: 100%;
-              text-align: center;
-            }
-            .wallet-title {
-              font-size: 1.5rem;
-              font-weight: bold;
-              background: linear-gradient(45deg, #06b6d4, #8b5cf6);
-              -webkit-background-clip: text;
-              -webkit-text-fill-color: transparent;
-              margin-bottom: 2rem;
-            }
-            .wallet-grid {
-              display: grid;
-              gap: 1rem;
-              margin-bottom: 2rem;
-            }
-            .wallet-btn {
-              display: flex;
-              align-items: center;
-              gap: 1rem;
-              padding: 1rem;
-              background: rgba(30, 41, 59, 0.8);
-              border: 1px solid rgba(99, 102, 241, 0.3);
-              border-radius: 0.5rem;
-              color: white;
-              text-decoration: none;
-              transition: all 0.3s ease;
-              cursor: pointer;
-            }
-            .wallet-btn:hover {
-              background: rgba(99, 102, 241, 0.2);
-              transform: translateY(-2px);
-            }
-            .wallet-icon {
-              width: 32px;
-              height: 32px;
-              border-radius: 50%;
-            }
-            .close-btn {
-              position: absolute;
-              top: 1rem;
-              right: 1rem;
-              background: rgba(239, 68, 68, 0.8);
-              border: none;
-              color: white;
-              width: 32px;
-              height: 32px;
-              border-radius: 50%;
-              cursor: pointer;
-              font-size: 1rem;
-            }
-          </style>
-        </head>
-        <body>
-          <button class="close-btn" onclick="window.close()">×</button>
-          <div class="wallet-container">
-            <h2 class="wallet-title">Connect Your Wallet</h2>
-            <p style="color: #cbd5e1; margin-bottom: 2rem;">Choose your preferred wallet to access The Portal</p>
-            
-            <div class="wallet-grid">
-              <button class="wallet-btn" onclick="connectWallet('MetaMask')">
-                <div class="wallet-icon" style="background: linear-gradient(45deg, #f6851b, #e2761b); display: flex; align-items: center; justify-content: center;">
-                  🦊
-                </div>
-                <div>
-                  <div style="font-weight: 600;">MetaMask</div>
-                  <div style="font-size: 0.8rem; color: #94a3b8;">Most popular</div>
-                </div>
-              </button>
-              
-              <button class="wallet-btn" onclick="connectWallet('WalletConnect')">
-                <div class="wallet-icon" style="background: linear-gradient(45deg, #3b82f6, #1d4ed8); display: flex; align-items: center; justify-content: center;">
-                  🔗
-                </div>
-                <div>
-                  <div style="font-weight: 600;">WalletConnect</div>
-                  <div style="font-size: 0.8rem; color: #94a3b8;">Scan with mobile</div>
-                </div>
-              </button>
-              
-              <button class="wallet-btn" onclick="connectWallet('Coinbase')">
-                <div class="wallet-icon" style="background: linear-gradient(45deg, #0052ff, #0040cc); display: flex; align-items: center; justify-content: center;">
-                  💼
-                </div>
-                <div>
-                  <div style="font-weight: 600;">Coinbase Wallet</div>
-                  <div style="font-size: 0.8rem; color: #94a3b8;">Easy to use</div>
-                </div>
-              </button>
-            </div>
-            
-            <p style="font-size: 0.8rem; color: #94a3b8;">
-              By connecting, you agree to our Terms of Service and Privacy Policy
-            </p>
-          </div>
-          
-          <script>
-            function connectWallet(walletName) {
-              alert('🔗 Connecting to ' + walletName + '...\\n\\nIn a real application, this would initiate the wallet connection process.');
-              setTimeout(() => {
-                window.close();
-              }, 2000);
-            }
-          </script>
-        </body>
-        </html>
-      `);
-      walletWindow.document.close();
-    }
-    
-    setTimeout(() => {
-      setIsWalletConnecting(false);
     }, 3000);
   };
 
@@ -355,22 +209,35 @@ export default function Header() {
             </DropdownMenuContent>
           </DropdownMenu>
           
-          {/* Connect Wallet Button */}
-          <Button 
-            variant="outline" 
+          {isConnected && address && (
+            <div className="hidden md:flex flex-col text-xs text-right leading-tight" aria-live="polite">
+              <span className="font-medium text-cyan-200">{shortAddress}</span>
+              <span className="text-gray-400">{chain?.name ?? "Unsupported network"}</span>
+            </div>
+          )}
+          <Button
+            variant="outline"
             size="sm"
             className="glassmorphism border-cyan-400/30 hover:bg-white/10 px-2 md:px-4"
-            onClick={handleConnectWallet}
-            disabled={isWalletConnecting}
+            onClick={openWalletModal}
           >
-            <i className={`${isWalletConnecting ? 'fas fa-spinner fa-spin' : 'fas fa-wallet'} mr-1 md:mr-2`}></i>
+            <i className="fas fa-wallet mr-1 md:mr-2"></i>
             <span className="hidden sm:inline">
-              {isWalletConnecting ? 'Connecting...' : 'Connect your Wallet'}
+              {isConnected ? "Sign in / Link" : "Connect your Wallet"}
             </span>
-            <span className="sm:hidden">
-              {isWalletConnecting ? '...' : 'Wallet'}
-            </span>
+            <span className="sm:hidden">{isConnected ? "Sign in" : "Wallet"}</span>
           </Button>
+          {isConnected && (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="text-gray-300 hover:text-white px-2"
+              onClick={() => disconnect()}
+              aria-label="Disconnect wallet"
+            >
+              Disconnect
+            </Button>
+          )}
         </div>
       </div>
     </header>

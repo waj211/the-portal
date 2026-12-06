@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -8,6 +8,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useToast } from "@/hooks/use-toast";
 import { apiRequest } from "@/lib/queryClient";
+import { loadTurnstile } from "@/lib/turnstile";
 
 interface SignupModalProps {
   isOpen: boolean;
@@ -22,11 +23,98 @@ export default function SignupModal({ isOpen, onClose }: SignupModalProps) {
     password: "",
     role: "",
     gdprConsent: false,
-    captchaVerified: false
+    website: "",
   });
+  const captchaContainerRef = useRef<HTMLDivElement>(null);
+  const captchaWidgetIdRef = useRef<string | null>(null);
+  const [captchaSiteKey, setCaptchaSiteKey] = useState<string | null>(null);
+  const [captchaEnabled, setCaptchaEnabled] = useState(false);
+  const [captchaConfigLoaded, setCaptchaConfigLoaded] = useState(false);
+  const [captchaToken, setCaptchaToken] = useState("");
+  const [captchaError, setCaptchaError] = useState("");
   
   const { toast } = useToast();
   const queryClient = useQueryClient();
+
+  useEffect(() => {
+    if (!isOpen || step !== 3) return;
+
+    let cancelled = false;
+    setCaptchaSiteKey(null);
+    setCaptchaEnabled(false);
+    setCaptchaConfigLoaded(false);
+    setCaptchaToken("");
+    setCaptchaError("");
+
+    fetch("/api/captcha/config", { cache: "no-store" })
+      .then(async (response) => {
+        if (!response.ok) throw new Error("Captcha configuration is unavailable.");
+        const config = (await response.json()) as { enabled?: unknown; siteKey?: unknown };
+        if (typeof config.enabled !== "boolean") {
+          throw new Error("Security verification settings are unavailable.");
+        }
+        if (config.enabled) {
+          if (typeof config.siteKey !== "string" || !config.siteKey.trim()) {
+            throw new Error("Security verification settings are unavailable.");
+          }
+          if (!cancelled) {
+            setCaptchaEnabled(true);
+            setCaptchaSiteKey(config.siteKey);
+          }
+        } else if (!cancelled) {
+          setCaptchaEnabled(false);
+          setCaptchaSiteKey(null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setCaptchaError("Security settings could not be loaded. Please try again.");
+      })
+      .finally(() => {
+        if (!cancelled) setCaptchaConfigLoaded(true);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, step]);
+
+  useEffect(() => {
+    if (!isOpen || step !== 3 || !captchaEnabled || !captchaSiteKey || !captchaContainerRef.current) return;
+
+    let cancelled = false;
+    setCaptchaError("");
+    loadTurnstile()
+      .then((turnstile) => {
+        if (cancelled || !captchaContainerRef.current) return;
+        captchaWidgetIdRef.current = turnstile.render(captchaContainerRef.current, {
+          sitekey: captchaSiteKey,
+          callback: (token) => {
+            setCaptchaToken(token);
+            setCaptchaError("");
+          },
+          "expired-callback": () => {
+            setCaptchaToken("");
+            setCaptchaError("The security check expired. Please complete it again.");
+          },
+          "error-callback": () => {
+            setCaptchaToken("");
+            setCaptchaError("The security check could not be completed. Please try again.");
+          },
+        });
+      })
+      .catch(() => {
+        if (!cancelled) setCaptchaError("Security verification could not be loaded. Please try again.");
+      });
+
+    return () => {
+      cancelled = true;
+      if (captchaWidgetIdRef.current && window.turnstile) {
+        window.turnstile.remove(captchaWidgetIdRef.current);
+        captchaWidgetIdRef.current = null;
+      }
+      setCaptchaToken("");
+    };
+  }, [isOpen, step, captchaEnabled, captchaSiteKey]);
 
   const createUserMutation = useMutation({
     mutationFn: async (userData: any) => {
@@ -42,6 +130,10 @@ export default function SignupModal({ isOpen, onClose }: SignupModalProps) {
       setStep(4); // Final success step
     },
     onError: (error: any) => {
+      setCaptchaToken("");
+      if (captchaWidgetIdRef.current && window.turnstile) {
+        window.turnstile.reset(captchaWidgetIdRef.current);
+      }
       toast({
         title: "Registration Failed",
         description: error.message || "Please try again later.",
@@ -69,10 +161,16 @@ export default function SignupModal({ isOpen, onClose }: SignupModalProps) {
       return;
     }
     
-    if (step === 3 && (!formData.gdprConsent || !formData.captchaVerified)) {
+    if (
+      step === 3 &&
+      (!formData.gdprConsent ||
+        !captchaConfigLoaded ||
+        Boolean(captchaError) ||
+        (captchaEnabled && !captchaToken))
+    ) {
       toast({
         title: "Verification Required",
-        description: "Please confirm your privacy preference and complete the security check.",
+        description: "Please confirm your privacy preference and complete any required security check.",
         variant: "destructive",
       });
       return;
@@ -85,7 +183,9 @@ export default function SignupModal({ isOpen, onClose }: SignupModalProps) {
         email: formData.email,
         password: formData.password,
         role: formData.role,
-        onboardingCompleted: false
+        onboardingCompleted: false,
+        captchaToken: captchaEnabled ? captchaToken : undefined,
+        website: formData.website,
       });
     } else {
       setStep(step + 1);
@@ -94,16 +194,6 @@ export default function SignupModal({ isOpen, onClose }: SignupModalProps) {
 
   const handleBack = () => {
     setStep(step - 1);
-  };
-
-  const mockCaptcha = () => {
-    setTimeout(() => {
-      setFormData(prev => ({ ...prev, captchaVerified: true }));
-      toast({
-        title: "CAPTCHA Verified",
-        description: "Human verification complete!",
-      });
-    }, 1000);
   };
 
   const renderStep = () => {
@@ -143,6 +233,17 @@ export default function SignupModal({ isOpen, onClose }: SignupModalProps) {
                 onChange={(e) => setFormData(prev => ({ ...prev, password: e.target.value }))}
                 placeholder="Create a secure password"
                 className="glassmorphism"
+              />
+            </div>
+            <div aria-hidden="true" className="absolute -left-[10000px] top-auto h-px w-px overflow-hidden">
+              <Label htmlFor="signup-website">Leave this field empty</Label>
+              <Input
+                id="signup-website"
+                name="website"
+                tabIndex={-1}
+                autoComplete="off"
+                value={formData.website}
+                onChange={(event) => setFormData((prev) => ({ ...prev, website: event.target.value }))}
               />
             </div>
           </div>
@@ -210,23 +311,25 @@ export default function SignupModal({ isOpen, onClose }: SignupModalProps) {
               </div>
               
               <div className="glassmorphism p-4 rounded-lg">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <p className="font-medium">CAPTCHA Verification</p>
-                    <p className="text-sm text-gray-400">Verify you're human</p>
-                  </div>
-                  {formData.captchaVerified ? (
-                    <div className="flex items-center text-green-400">
-                      <i className="fas fa-check-circle mr-2"></i>
-                      Verified
-                    </div>
-                  ) : (
-                    <Button onClick={mockCaptcha} size="sm" variant="outline">
-                      <i className="fas fa-robot mr-2"></i>
-                      Verify
-                    </Button>
-                  )}
-                </div>
+                <p className="font-medium mb-2">Security Verification</p>
+                {!captchaConfigLoaded ? (
+                  <p className="text-sm text-gray-400 mt-2">Loading security settings…</p>
+                ) : captchaError ? (
+                  <p role="alert" className="text-sm text-red-400 mt-2">{captchaError}</p>
+                ) : captchaEnabled ? (
+                  <>
+                    <div ref={captchaContainerRef} />
+                    {captchaToken ? (
+                      <p role="status" className="text-sm text-green-400 mt-2">Verification complete.</p>
+                    ) : (
+                      <p className="text-sm text-gray-400 mt-2">Complete the check to continue.</p>
+                    )}
+                  </>
+                ) : (
+                  <p className="text-sm text-gray-400 mt-2">
+                    Turnstile is not configured. Signups are limited to three per hour per IP address.
+                  </p>
+                )}
               </div>
             </div>
           </div>

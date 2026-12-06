@@ -50,7 +50,12 @@ app.use((req, res, next) => {
     const duration = Date.now() - start;
     if (path.startsWith("/api")) {
       let logLine = `${req.method} ${path} ${res.statusCode} in ${duration}ms`;
-      if (capturedJsonResponse) {
+      const containsPrivateResponse =
+        path.startsWith("/api/auth/") ||
+        path.startsWith("/api/users/") ||
+        path === "/api/users" ||
+        path === "/api/contact";
+      if (capturedJsonResponse && !containsPrivateResponse) {
         logLine += ` :: ${JSON.stringify(capturedJsonResponse)}`;
       }
 

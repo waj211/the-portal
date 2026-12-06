@@ -4,9 +4,14 @@ import { storage } from "./storage";
 import type { User } from "@shared/schema";
 import { z } from "zod";
 import { isBcryptHash, verifyPassword } from "./passwords";
+import { generateNonce, SiweMessage } from "siwe";
+import { recoverMessageAddress } from "viem";
 
 const CRYPTO_CACHE_TTL_MS = 60_000;
 const SESSION_COOKIE_NAME = "portal.sid";
+const TURNSTILE_SITE_KEY = process.env.VITE_TURNSTILE_SITE_KEY?.trim() ?? "";
+const TURNSTILE_SECRET_KEY = process.env.TURNSTILE_SECRET_KEY?.trim() ?? "";
+const TURNSTILE_ENABLED = Boolean(TURNSTILE_SITE_KEY && TURNSTILE_SECRET_KEY);
 const roleSchema = z.enum(["creator", "developer", "investor"]);
 const signupSchema = z.object({
   username: z.string().trim().min(1).max(64),
@@ -19,10 +24,22 @@ const signupSchema = z.object({
       message: "Password must be at most 72 bytes.",
     }),
   role: roleSchema,
+  captchaToken: z.string().trim().max(2048).optional(),
+  website: z.string().trim().max(1000).optional(),
 });
 const loginSchema = z.object({
   email: z.string().trim().email().max(254),
   password: z.string().min(1).max(256),
+  captchaToken: z.string().trim().max(2048).optional(),
+});
+const siweVerifySchema = z.object({
+  message: z.string().trim().min(1).max(4096),
+  signature: z.string().regex(/^0x[0-9a-fA-F]{130}$/),
+});
+const contactMessageSchema = z.object({
+  name: z.string().trim().min(1).max(100),
+  email: z.string().trim().email().max(254),
+  message: z.string().trim().min(10).max(5000),
 });
 const onboardingInputSchema = z.object({
   currentStep: z.number().int().min(1).max(4),
@@ -37,6 +54,47 @@ interface CachedCryptoPrices {
 
 let cachedCryptoPrices: CachedCryptoPrices | null = null;
 let cryptoPriceFetch: Promise<CachedCryptoPrices> | null = null;
+
+type TurnstileResult = "valid" | "invalid" | "unavailable";
+
+async function verifyTurnstileToken(
+  token: string,
+  secret: string,
+  remoteIp?: string,
+): Promise<TurnstileResult> {
+  try {
+    const response = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        secret,
+        response: token,
+        ...(remoteIp ? { remoteip: remoteIp } : {}),
+      }),
+      signal: AbortSignal.timeout(10_000),
+    });
+
+    if (!response.ok) {
+      console.error(`Turnstile verification service returned ${response.status}.`);
+      return "unavailable";
+    }
+
+    const result: unknown = await response.json();
+    if (
+      typeof result === "object" &&
+      result !== null &&
+      "success" in result &&
+      result.success === true
+    ) {
+      return "valid";
+    }
+
+    return "invalid";
+  } catch (error) {
+    console.error("Turnstile verification request failed:", error);
+    return "unavailable";
+  }
+}
 
 function createRateLimiter(maxRequests: number, windowMs: number): RequestHandler {
   const attempts = new Map<string, { count: number; resetAt: number }>();
@@ -146,8 +204,27 @@ async function fetchCryptoPrices(): Promise<CachedCryptoPrices> {
 }
 
 export async function registerRoutes(app: Express): Promise<Server> {
-  const signupRateLimit = createRateLimiter(5, 15 * 60 * 1000);
+  const signupRateLimit = TURNSTILE_ENABLED
+    ? createRateLimiter(5, 15 * 60 * 1000)
+    : createRateLimiter(3, 60 * 60 * 1000);
   const loginRateLimit = createRateLimiter(10, 15 * 60 * 1000);
+  const siweRateLimit = createRateLimiter(10, 15 * 60 * 1000);
+  const contactRateLimit = createRateLimiter(5, 15 * 60 * 1000);
+  const loginFailures = new Map<string, { count: number; resetAt: number }>();
+  const loginFailureWindowMs = 15 * 60 * 1000;
+
+  if (!TURNSTILE_ENABLED) {
+    console.warn("Turnstile not configured, signup protected by rate limit only");
+  }
+
+  // The site key is public and is only used to render the browser widget.
+  app.get("/api/captcha/config", (_req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.json({
+      enabled: TURNSTILE_ENABLED,
+      siteKey: TURNSTILE_ENABLED ? TURNSTILE_SITE_KEY : null,
+    });
+  });
 
   // Get top 20 cryptocurrency prices with a shared 60-second server cache.
   app.get("/api/crypto-prices", async (req, res) => {
@@ -191,6 +268,28 @@ export async function registerRoutes(app: Express): Promise<Server> {
   app.post("/api/users", signupRateLimit, async (req, res) => {
     try {
       const userData = signupSchema.parse(req.body);
+      if (userData.website) {
+        return res.status(400).json({ message: "Invalid signup request." });
+      }
+
+      if (TURNSTILE_ENABLED) {
+        if (!userData.captchaToken) {
+          return res.status(400).json({ message: "Complete the security check before signing up." });
+        }
+
+        const verification = await verifyTurnstileToken(
+          userData.captchaToken,
+          TURNSTILE_SECRET_KEY,
+          req.ip,
+        );
+        if (verification === "invalid") {
+          return res.status(400).json({ message: "Security verification failed. Please try again." });
+        }
+        if (verification === "unavailable") {
+          return res.status(503).json({ message: "Security verification is temporarily unavailable." });
+        }
+      }
+
       const email = userData.email.toLowerCase();
 
       const existingUser = await storage.getUserByEmail(email);
@@ -224,13 +323,59 @@ export async function registerRoutes(app: Express): Promise<Server> {
   app.post("/api/auth/login", loginRateLimit, async (req, res) => {
     try {
       const credentials = loginSchema.parse(req.body);
+      const failureKey = req.ip || req.socket.remoteAddress || "unknown";
+      const now = Date.now();
+      let failureState = loginFailures.get(failureKey);
+      if (!failureState || failureState.resetAt <= now) {
+        failureState = { count: 0, resetAt: now + loginFailureWindowMs };
+        loginFailures.set(failureKey, failureState);
+      }
+      if (loginFailures.size > 1_000) {
+        Array.from(loginFailures.entries()).forEach(([ip, state]) => {
+          if (state.resetAt <= now) loginFailures.delete(ip);
+        });
+      }
+
+      const captchaRequired = TURNSTILE_ENABLED && failureState.count >= 3;
+      if (captchaRequired) {
+        if (!credentials.captchaToken) {
+          return res.status(403).json({
+            message: "Complete the security check before signing in.",
+            captchaRequired: true,
+          });
+        }
+
+        const verification = await verifyTurnstileToken(
+          credentials.captchaToken,
+          TURNSTILE_SECRET_KEY,
+          req.ip,
+        );
+        if (verification === "invalid") {
+          return res.status(400).json({
+            message: "Security verification failed. Please try again.",
+            captchaRequired: true,
+          });
+        }
+        if (verification === "unavailable") {
+          return res.status(503).json({
+            message: "Security verification is temporarily unavailable.",
+            captchaRequired: true,
+          });
+        }
+      }
+
       const user = await storage.getUserByEmail(credentials.email.toLowerCase());
       const validPassword = await verifyPassword(credentials.password, user?.password);
 
       if (!user || !validPassword) {
-        return res.status(401).json({ message: "Invalid email or password." });
+        failureState.count += 1;
+        return res.status(401).json({
+          message: "Invalid email or password.",
+          captchaRequired: TURNSTILE_ENABLED && failureState.count >= 3,
+        });
       }
 
+      loginFailures.delete(failureKey);
       if (user.password && !isBcryptHash(user.password)) {
         await storage.updateUser(user.id, { password: credentials.password });
       }
@@ -289,6 +434,196 @@ export async function registerRoutes(app: Express): Promise<Server> {
     } catch (error) {
       console.error("Failed to load current user:", error);
       return res.status(500).json({ message: "Unable to load the current user." });
+    }
+  });
+
+  app.get("/api/auth/siwe/nonce", siweRateLimit, async (req, res) => {
+    try {
+      req.session.siweNonce = generateNonce();
+      req.session.siweNonceIssuedAt = Date.now();
+      await saveSession(req);
+      res.setHeader("Cache-Control", "no-store");
+      return res.json({ nonce: req.session.siweNonce });
+    } catch (error) {
+      console.error("Failed to create wallet sign-in challenge:", error);
+      return res.status(500).json({ message: "Wallet sign-in is temporarily unavailable." });
+    }
+  });
+
+  app.post("/api/auth/siwe/verify", siweRateLimit, async (req, res) => {
+    const credentials = siweVerifySchema.safeParse(req.body);
+    if (!credentials.success) {
+      return res.status(400).json({ message: "Invalid wallet sign-in request." });
+    }
+
+    const nonce = req.session.siweNonce;
+    const nonceIssuedAt = req.session.siweNonceIssuedAt;
+    const clearChallenge = async () => {
+      delete req.session.siweNonce;
+      delete req.session.siweNonceIssuedAt;
+      await saveSession(req);
+    };
+
+    if (
+      !nonce ||
+      !nonceIssuedAt ||
+      Date.now() - nonceIssuedAt > 5 * 60 * 1000 ||
+      nonceIssuedAt > Date.now()
+    ) {
+      await clearChallenge();
+      return res.status(400).json({ message: "Wallet sign-in expired. Please try again." });
+    }
+
+    let message: SiweMessage;
+    try {
+      message = new SiweMessage(credentials.data.message);
+    } catch {
+      await clearChallenge();
+      return res.status(400).json({ message: "Invalid wallet sign-in message." });
+    }
+
+    const requestHost = req.get("host")?.toLowerCase();
+    const requestHostname = req.hostname.toLowerCase();
+    const devDomain = process.env.REPLIT_DEV_DOMAIN?.toLowerCase().replace(/:\d+$/, "");
+    const allowedHostname =
+      requestHostname === "portaldeed.com" ||
+      Boolean(devDomain && requestHostname === devDomain);
+
+    if (
+      !requestHost ||
+      !allowedHostname ||
+      message.domain.toLowerCase() !== requestHost ||
+      message.version !== "1" ||
+      message.nonce !== nonce ||
+      message.chainId === undefined ||
+      ![1, 8453, 137].includes(message.chainId)
+    ) {
+      await clearChallenge();
+      return res.status(400).json({ message: "Wallet sign-in must use this supported site and network." });
+    }
+    if (message.scheme && message.scheme !== req.protocol) {
+      await clearChallenge();
+      return res.status(400).json({ message: "Wallet sign-in scheme did not match this site." });
+    }
+
+    let messageOrigin: string;
+    try {
+      messageOrigin = new URL(message.uri).origin;
+    } catch {
+      await clearChallenge();
+      return res.status(400).json({ message: "Invalid wallet sign-in origin." });
+    }
+
+    const expectedOrigin = `${req.protocol}://${requestHost}`;
+    if (messageOrigin !== expectedOrigin) {
+      await clearChallenge();
+      return res.status(400).json({ message: "Wallet sign-in origin did not match this site." });
+    }
+
+    const issuedAt = message.issuedAt ? Date.parse(message.issuedAt) : Number.NaN;
+    const expirationTime = message.expirationTime
+      ? Date.parse(message.expirationTime)
+      : Number.NaN;
+    const notBefore = message.notBefore ? Date.parse(message.notBefore) : null;
+    const now = Date.now();
+    if (
+      !Number.isFinite(issuedAt) ||
+      issuedAt < now - 5 * 60 * 1000 ||
+      issuedAt > now + 30_000 ||
+      !Number.isFinite(expirationTime) ||
+      expirationTime <= now ||
+      expirationTime > issuedAt + 5 * 60 * 1000 ||
+      (message.notBefore &&
+        (notBefore === null || !Number.isFinite(notBefore) || notBefore > now))
+    ) {
+      await clearChallenge();
+      return res.status(400).json({ message: "Wallet sign-in expired. Please try again." });
+    }
+
+    let recoveredAddress: string;
+    try {
+      recoveredAddress = await recoverMessageAddress({
+        message: message.prepareMessage(),
+        signature: credentials.data.signature as `0x${string}`,
+      });
+    } catch {
+      await clearChallenge();
+      return res.status(401).json({ message: "Wallet signature could not be verified." });
+    }
+    if (recoveredAddress.toLowerCase() !== message.address.toLowerCase()) {
+      await clearChallenge();
+      return res.status(401).json({ message: "Wallet signature could not be verified." });
+    }
+
+    const currentUserId = req.session.userId;
+    await clearChallenge();
+
+    try {
+      const walletAddress = message.address.toLowerCase();
+      const walletOwner = await storage.getUserByWalletAddress(walletAddress);
+      const currentUser = currentUserId ? await storage.getUser(currentUserId) : undefined;
+
+      if (currentUserId && !currentUser) {
+        return res.status(401).json({ message: "Your session has expired. Please sign in again." });
+      }
+      if (currentUser && walletOwner && walletOwner.id !== currentUser.id) {
+        return res.status(409).json({ message: "This wallet is linked to another account." });
+      }
+      if (
+        currentUser?.walletAddress &&
+        currentUser.walletAddress.toLowerCase() !== walletAddress
+      ) {
+        return res.status(409).json({ message: "This account already has a wallet linked." });
+      }
+
+      let user: User | undefined;
+      if (currentUser) {
+        user = walletOwner ?? await storage.updateUser(currentUser.id, { walletAddress });
+      } else {
+        user = walletOwner ?? await storage.createUser({
+          username: null,
+          email: null,
+          password: null,
+          walletAddress,
+          role: null,
+          onboardingCompleted: false,
+        });
+      }
+
+      if (!user) {
+        return res.status(500).json({ message: "Unable to finish wallet sign-in." });
+      }
+
+      await regenerateSession(req);
+      req.session.userId = user.id;
+      await saveSession(req);
+      return res.json({ user: toPublicUser(user) });
+    } catch (error) {
+      if (
+        typeof error === "object" &&
+        error !== null &&
+        "code" in error &&
+        error.code === "23505"
+      ) {
+        return res.status(409).json({ message: "This wallet is already linked to an account." });
+      }
+      console.error("Wallet sign-in failed:", error);
+      return res.status(500).json({ message: "Unable to sign in with this wallet right now." });
+    }
+  });
+
+  app.post("/api/contact", contactRateLimit, async (req, res) => {
+    const parsed = contactMessageSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ message: "Please check the contact form and try again." });
+    }
+
+    try {
+      await storage.createContactMessage(parsed.data);
+      return res.status(201).json({ message: "Your message was received." });
+    } catch (error) {
+      console.error("Failed to save contact message:", error);
+      return res.status(500).json({ message: "We could not save your message. Please try again." });
     }
   });
 
